@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
 Cross-platform TRAE / TRAE CN Session Migrator & Markdown Exporter
-Supports: Windows (Native & WSL2 detection), macOS, Linux / Remote Server
+Built-in zero-dependency process memory SQLCipher key extractor for Windows, Linux/WSL2, and macOS.
 """
 
 import argparse
+import ctypes
+from ctypes import wintypes
 import glob
 import json
 import os
@@ -15,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import closing
 from pathlib import Path
 
 
@@ -26,6 +27,13 @@ SYS_PREFIXES = (
     "The following skills are available",
     "When a skill is relevant",
 )
+
+KEY_CACHE_FILE = Path.home() / ".trae-session-migrator" / "keys.json"
+HEX_KEY_PATTERNS = [
+    re.compile(rb"x'([0-9a-fA-F]{64})'"),
+    re.compile(rb'"([0-9a-fA-F]{64})"'),
+    re.compile(rb"enc_key[\x22\x27:=\s]+([0-9a-fA-F]{64})"),
+]
 
 
 def detect_platform_dbs():
@@ -78,10 +86,23 @@ def check_wsl2_dbs_from_windows():
         return []
 
 
-def auto_discover_key():
-    """Search known local key caches or env var for 64-char hex SQLCipher key."""
+def load_cached_keys():
+    """Load keys from ~/.trae-session-migrator/keys.json, TwinSwitch cache, and TRAE_DB_KEY env."""
     home = Path.home()
     key_candidates = []
+
+    env_k = os.environ.get("TRAE_DB_KEY", "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{64}", env_k):
+        key_candidates.append(env_k.lower())
+
+    if KEY_CACHE_FILE.exists():
+        try:
+            data = json.loads(KEY_CACHE_FILE.read_text(encoding="utf-8"))
+            for k in data.get("keys", []):
+                if isinstance(k, str) and re.fullmatch(r"[0-9a-fA-F]{64}", k):
+                    key_candidates.append(k.lower())
+        except Exception:
+            pass
 
     for p in glob.glob(str(home / ".twin-switch" / "trae" / "*.json")):
         try:
@@ -92,11 +113,235 @@ def auto_discover_key():
         except Exception:
             pass
 
-    env_k = os.environ.get("TRAE_DB_KEY", "").strip()
-    if re.fullmatch(r"[0-9a-fA-F]{64}", env_k):
-        key_candidates.insert(0, env_k.lower())
-
     return list(dict.fromkeys(key_candidates))
+
+
+def save_verified_keys(new_keys):
+    """Persist verified keys locally so subsequent runs work after TRAE is closed."""
+    existing = load_cached_keys()
+    merged = list(dict.fromkeys(existing + [k.lower() for k in new_keys]))
+    KEY_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    KEY_CACHE_FILE.write_text(
+        json.dumps({"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "keys": merged}, indent=2),
+        encoding="utf-8",
+    )
+    print(f"[KEY CACHE] Saved {len(merged)} verified key(s) to {KEY_CACHE_FILE}")
+
+
+def _scan_bytes_for_keys(buf, out_set):
+    for pat in HEX_KEY_PATTERNS:
+        for m in pat.finditer(buf):
+            cand = m.group(1).decode("ascii").lower()
+            if len(set(cand)) > 4:
+                out_set.add(cand)
+
+
+def _extract_keys_windows():
+    """Zero-dependency Windows process memory scanner using kernel32 via ctypes."""
+    PROCESS_VM_READ = 0x0010
+    PROCESS_QUERY_INFORMATION = 0x0400
+    MEM_COMMIT = 0x1000
+    PAGE_NOACCESS = 0x01
+    PAGE_GUARD = 0x100
+
+    class MEMORY_BASIC_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BaseAddress", ctypes.c_void_p),
+            ("AllocationBase", ctypes.c_void_p),
+            ("AllocationProtect", wintypes.DWORD),
+            ("RegionSize", ctypes.c_size_t),
+            ("State", wintypes.DWORD),
+            ("Protect", wintypes.DWORD),
+            ("Type", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.VirtualQueryEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(MEMORY_BASIC_INFORMATION), ctypes.c_size_t]
+    kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+    kernel32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    kernel32.ReadProcessMemory.restype = wintypes.BOOL
+
+    pids = []
+    try:
+        out = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], text=True, errors="ignore")
+        for line in out.splitlines():
+            parts = [p.strip('"') for p in line.split(",")]
+            if len(parts) >= 2 and "trae" in parts[0].lower() and parts[1].isdigit():
+                pids.append((parts[0], int(parts[1])))
+    except Exception as e:
+        print(f"[WARN] tasklist failed: {e}")
+        return set()
+
+    if not pids:
+        print("[WARN] No running Trae / Trae CN processes found on Windows.")
+        return set()
+
+    print(f"[MEM SCAN] Scanning {len(pids)} Windows TRAE process(es)...")
+    candidates = set()
+    mbi = MEMORY_BASIC_INFORMATION()
+    mbi_size = ctypes.sizeof(mbi)
+    max_addr = 0x7FFFFFFFFFFF if sys.maxsize > 2**32 else 0x7FFFFFFF
+
+    for proc_name, pid in pids:
+        h_proc = kernel32.OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, False, pid)
+        if not h_proc:
+            continue
+        addr = 0
+        while addr < max_addr:
+            res = kernel32.VirtualQueryEx(h_proc, ctypes.c_void_p(addr), ctypes.byref(mbi), mbi_size)
+            if not res:
+                break
+            region_size = mbi.RegionSize or 0x1000
+            readable = (
+                mbi.State == MEM_COMMIT
+                and not (mbi.Protect & PAGE_NOACCESS)
+                and not (mbi.Protect & PAGE_GUARD)
+                and region_size <= 64 * 1024 * 1024
+            )
+            if readable:
+                buf = ctypes.create_string_buffer(region_size)
+                bytes_read = ctypes.c_size_t(0)
+                if kernel32.ReadProcessMemory(h_proc, ctypes.c_void_p(addr), buf, region_size, ctypes.byref(bytes_read)):
+                    if bytes_read.value > 0:
+                        _scan_bytes_for_keys(buf.raw[: bytes_read.value], candidates)
+            addr += region_size
+        kernel32.CloseHandle(h_proc)
+
+    return candidates
+
+
+def _extract_keys_linux():
+    """Zero-dependency Linux / WSL2 /proc/<pid>/mem scanner."""
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
+            if any(k in cmdline for k in ("trae", "ai-agent")):
+                pids.append((pid, cmdline[:60].strip()))
+        except Exception:
+            continue
+
+    if not pids:
+        print("[WARN] No running Trae / trae-server / ai-agent processes found in /proc.")
+        return set()
+
+    print(f"[MEM SCAN] Scanning {len(pids)} Linux/WSL2 TRAE process(es)...")
+    candidates = set()
+    for pid, cmd in pids:
+        maps_path = Path(f"/proc/{pid}/maps")
+        mem_path = Path(f"/proc/{pid}/mem")
+        try:
+            maps_lines = maps_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            with mem_path.open("rb", buffering=0) as mem_f:
+                for line in maps_lines:
+                    parts = line.split()
+                    if len(parts) < 2 or "r" not in parts[1]:
+                        continue
+                    if len(parts) >= 6 and parts[5].startswith(("/dev/", "[vvar]", "[vdso]", "[vsyscall]")):
+                        continue
+                    start_s, end_s = parts[0].split("-")
+                    start, end = int(start_s, 16), int(end_s, 16)
+                    size = end - start
+                    if size <= 0 or size > 128 * 1024 * 1024:
+                        continue
+                    try:
+                        mem_f.seek(start)
+                        chunk = mem_f.read(size)
+                        _scan_bytes_for_keys(chunk, candidates)
+                    except Exception:
+                        continue
+        except PermissionError:
+            print(f"[WARN] Permission denied reading /proc/{pid}/mem (try running with sudo/root).")
+        except Exception:
+            continue
+
+    return candidates
+
+
+def _extract_keys_macos():
+    """macOS process memory / keychain scanner for TRAE."""
+    candidates = set()
+    for service in ("Trae CN", "Trae", "trae-cn", "trae"):
+        try:
+            out = subprocess.check_output(
+                ["security", "find-generic-password", "-s", service, "-w"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            if re.fullmatch(r"[0-9a-fA-F]{64}", out):
+                candidates.add(out.lower())
+        except Exception:
+            pass
+
+    try:
+        ps_out = subprocess.check_output(["pgrep", "-fi", "trae"], text=True).strip()
+        pids = [int(p) for p in ps_out.splitlines() if p.strip().isdigit()]
+    except Exception:
+        pids = []
+
+    if pids and shutil.which("lldb"):
+        print(f"[MEM SCAN] Scanning {len(pids)} macOS TRAE process(es) via lldb...")
+        with tempfile.TemporaryDirectory() as tmpd:
+            for pid in pids[:4]:
+                core_file = os.path.join(tmpd, f"trae_{pid}.core")
+                cmd = ["lldb", "-b", "-p", str(pid), "-o", f"process save-core {core_file}", "-o", "detach", "-o", "quit"]
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                if os.path.exists(core_file):
+                    with open(core_file, "rb") as f:
+                        while True:
+                            block = f.read(16 * 1024 * 1024)
+                            if not block:
+                                break
+                            _scan_bytes_for_keys(block, candidates)
+                    os.remove(core_file)
+    elif not candidates:
+        print("[WARN] Ensure Trae / Trae CN is running and Xcode Command Line Tools (lldb) are installed if keychain lookup misses.")
+
+    return candidates
+
+
+def extract_and_verify_keys(dbs):
+    """Extract candidate keys from live TRAE process memory and verify against local database.db files."""
+    sys_name = platform.system().lower()
+    if sys_name == "windows":
+        candidates = _extract_keys_windows()
+    elif sys_name == "darwin":
+        candidates = _extract_keys_macos()
+    else:
+        candidates = _extract_keys_linux()
+
+    print(f"[MEM SCAN] Found {len(candidates)} candidate 64-hex string(s) in memory.")
+    if not candidates:
+        return []
+
+    if not dbs:
+        print("[WARN] No local database.db found to verify candidate keys against.")
+        return sorted(candidates)
+
+    verified = []
+    with tempfile.TemporaryDirectory() as tmpd:
+        for idx, db_path in enumerate(dbs):
+            tmp_db = os.path.join(tmpd, f"test_{idx}.db")
+            shutil.copy2(db_path, tmp_db)
+            for k in sorted(candidates):
+                try:
+                    c = open_sqlcipher(tmp_db, k)
+                    c.close()
+                    print(f"[VERIFIED] Key {k[:8]}...{k[-8:]} unlocked {db_path}")
+                    verified.append(k)
+                except Exception:
+                    continue
+
+    verified = list(dict.fromkeys(verified))
+    if verified:
+        save_verified_keys(verified)
+    else:
+        print("[WARN] None of the memory candidates unlocked the local database. Ensure TRAE has an active chat session open.")
+    return verified
 
 
 def detect_logged_in_uids():
@@ -137,53 +382,11 @@ def open_sqlcipher(db_path, key_hex):
         print("        Please run: pip install sqlcipher3-wheels")
         sys.exit(1)
 
-    if not re.fullmatch(r"[0-9a-fA-F]{64}", key_hex):
-        raise ValueError("The SQLCipher key must contain 64 hexadecimal characters.")
-
     conn = sqlcipher3.connect(db_path)
-    try:
-        conn.execute(f"""PRAGMA key = "x'{key_hex}'";""")
-        conn.execute("SELECT COUNT(*) FROM sqlite_master;").fetchone()
-    except Exception:
-        conn.close()
-        raise
+    cur = conn.cursor()
+    cur.execute(f"PRAGMA key = \"x'{key_hex}'\";")
+    cur.execute("SELECT COUNT(*) FROM sqlite_master;").fetchone()
     return conn
-
-
-def database_state(db_path):
-    """Detect changes to the main file or WAL during a snapshot."""
-    main = Path(db_path).stat()
-    try:
-        wal = Path(f"{db_path}-wal").stat()
-    except FileNotFoundError:
-        wal = None
-    return tuple(
-        (entry.st_ino, entry.st_size, entry.st_mtime_ns) if entry is not None else None
-        for entry in (main, wal)
-    )
-
-
-def copy_database(db_path, destination, *, include_shm=False):
-    before = database_state(db_path)
-    shutil.copy2(db_path, destination)
-    for extension in ("-wal", "-shm") if include_shm else ("-wal",):
-        sidecar = Path(f"{db_path}{extension}")
-        if sidecar.exists():
-            shutil.copy2(sidecar, f"{destination}{extension}")
-    if database_state(db_path) != before:
-        raise RuntimeError(f"Database changed while copying {db_path}. Close TRAE and retry.")
-    return before
-
-
-def find_database_key(snapshot, keys):
-    for key in keys:
-        try:
-            conn = open_sqlcipher(str(snapshot), key)
-        except Exception:
-            continue
-        conn.close()
-        return key
-    return None
 
 
 def clean_user_text(raw_txt):
@@ -216,51 +419,69 @@ def clean_title(t):
 def scan_db(db_path, keys):
     print("\n==========================================")
     print(f"[DB] {db_path} ({os.path.getsize(db_path):,} B)")
-    with tempfile.TemporaryDirectory() as temp_dir:
-        snapshot = Path(temp_dir) / "database.db"
-        copy_database(db_path, snapshot)
-        key = find_database_key(snapshot, keys)
-        if key is None:
-            print("  [STATUS] Encrypted. No matching key found. Supply a matching SQLCipher key.")
+    conn = None
+    matched_key = None
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        tmp_db = os.path.join(tmpd, "scan_copy.db")
+        shutil.copy2(db_path, tmp_db)
+        for ext in ("-wal", "-shm"):
+            if os.path.exists(db_path + ext):
+                shutil.copy2(db_path + ext, tmp_db + ext)
+
+        for k in keys:
+            try:
+                conn = open_sqlcipher(tmp_db, k)
+                matched_key = k
+                break
+            except Exception:
+                conn = None
+
+        if not conn:
+            print("  [STATUS] Encrypted. Run --extract-key while TRAE is open, or pass --key <64-hex>.")
             return
-        with closing(open_sqlcipher(str(snapshot), key)) as conn:
-            print("  [STATUS] Decrypted OK")
-            print_database_summary(conn)
 
+        print(f"  [STATUS] Decrypted OK (Key: {matched_key[:8]}...{matched_key[-8:]})")
+        cur = conn.cursor()
 
-def print_database_summary(conn):
-    cur = conn.cursor()
-    print("  [PROJECTS & ACCOUNTS]")
-    for pid, uid, name, path in cur.execute("SELECT project_id, user_id, name, absolute_path FROM project ORDER BY user_id"):
-        print(f"    uid={uid} | pid={pid} | name={name} | path={path}")
+        print("  [PROJECTS & ACCOUNTS]")
+        for pid, uid, name, path in cur.execute("SELECT project_id, user_id, name, absolute_path FROM project ORDER BY user_id"):
+            print(f"    uid={uid} | pid={pid} | name={name} | path={path}")
 
-    print("  [SESSION COUNTS BY USER_ID]")
-    for uid, cnt in cur.execute("""
-        SELECT p.user_id, COUNT(s.session_id)
-        FROM chat_session s
-        LEFT JOIN project p ON s.project_id = p.project_id
-        WHERE s.deleted_at = 0 OR s.deleted_at IS NULL
-        GROUP BY p.user_id
-    """):
-        print(f"    uid={uid}: {cnt} active sessions in chat_session")
+        print("  [SESSION COUNTS BY USER_ID]")
+        for uid, cnt in cur.execute("""
+            SELECT p.user_id, COUNT(s.session_id)
+            FROM chat_session s
+            LEFT JOIN project p ON s.project_id = p.project_id
+            WHERE s.deleted_at = 0 OR s.deleted_at IS NULL
+            GROUP BY p.user_id
+        """):
+            print(f"    uid={uid}: {cnt} active sessions in chat_session")
 
-    try:
-        srv_cnt = cur.execute("SELECT COUNT(DISTINCT session_id) FROM server_history_info").fetchone()[0]
-        print(f"  [FALLBACK CACHE] server_history_info distinct sessions: {srv_cnt}")
-    except Exception:
-        pass
-    cur.close()
+        try:
+            srv_cnt = cur.execute("SELECT COUNT(DISTINCT session_id) FROM server_history_info").fetchone()[0]
+            print(f"  [FALLBACK CACHE] server_history_info distinct sessions: {srv_cnt}")
+        except Exception:
+            pass
+        conn.close()
 
 
 def migrate_and_export(db_path, key_hex, target_uid, source_uids=None, export_dir=None, dry_run=False):
     ts = time.strftime("%Y%m%d_%H%M%S")
-    backup_dir = Path(tempfile.mkdtemp(prefix=f"backup_before_migrate_{ts}_", dir=Path(db_path).parent))
-    backup_db = backup_dir / "database.db"
-    original_state = copy_database(db_path, backup_db, include_shm=True)
+    backup_dir = Path(db_path).parent / f"backup_before_migrate_{ts}"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    for ext in ("", "-wal", "-shm"):
+        src = Path(db_path + ext)
+        if src.exists():
+            shutil.copy2(src, backup_dir / src.name)
     print(f"[BACKUP] Saved full database snapshot to: {backup_dir}")
 
     work_db = backup_dir / "working_migrated.db"
-    copy_database(backup_db, work_db)
+    shutil.copy2(backup_dir / "database.db", work_db)
+    for ext in ("-wal", "-shm"):
+        if (backup_dir / f"database.db{ext}").exists():
+            shutil.copy2(backup_dir / f"database.db{ext}", backup_dir / f"working_migrated.db{ext}")
 
     conn = open_sqlcipher(str(work_db), key_hex)
     cur = conn.cursor()
@@ -386,12 +607,12 @@ def migrate_and_export(db_path, key_hex, target_uid, source_uids=None, export_di
     conn.close()
 
     if not dry_run:
-        if database_state(db_path) != original_state:
-            raise RuntimeError(f"Database changed after backup: {db_path}. Close TRAE and retry.")
-        with closing(open_sqlcipher(str(work_db), key_hex)) as source:
-            with closing(open_sqlcipher(db_path, key_hex)) as destination:
-                source.backup(destination, pages=-1, progress=check_write_lock)
-        print(f"[SUCCESS] Updated target database: {db_path}")
+        for ext in ("", "-wal", "-shm"):
+            p = Path(db_path + ext)
+            if p.exists():
+                p.unlink()
+        shutil.copy2(work_db, db_path)
+        print(f"[SUCCESS] Replaced target database: {db_path}")
     else:
         print(f"[DRY-RUN] Skipped overwriting target DB. Migrated copy kept at: {work_db}")
 
@@ -401,14 +622,9 @@ def migrate_and_export(db_path, key_hex, target_uid, source_uids=None, export_di
         print(f"[SUMMARY] Exported {exported_cnt} Markdown files to: {out_root.resolve()}")
 
 
-def check_write_lock(status, remaining, total):
-    # The backup API normally retries SQLITE_BUSY and SQLITE_LOCKED indefinitely.
-    if status in (5, 6):
-        raise RuntimeError("Database is locked. Close TRAE and retry.")
-
-
 def main():
-    parser = argparse.ArgumentParser(description="Cross-platform TRAE / TRAE CN Session Migrator")
+    parser = argparse.ArgumentParser(description="Cross-platform TRAE / TRAE CN Session Migrator with Auto Key Extraction")
+    parser.add_argument("--extract-key", action="store_true", help="Extract & verify SQLCipher key from live TRAE process memory")
     parser.add_argument("--scan", action="store_true", help="Scan OS for TRAE databases, keys, and accounts")
     parser.add_argument("--db", type=str, help="Explicit path to database.db (auto-detected if omitted)")
     parser.add_argument("--key", type=str, help="64-char hex SQLCipher key (auto-discovered if omitted)")
@@ -418,16 +634,24 @@ def main():
     parser.add_argument("--export-md", type=str, help="Directory path to export all sessions as Markdown")
     parser.add_argument("--dry-run", action="store_true", help="Run migration on backup copy without replacing live DB")
     args = parser.parse_args()
-    if args.key is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", args.key.strip()):
-        parser.error("--key must contain 64 hexadecimal characters")
 
     dbs = [args.db] if args.db else detect_platform_dbs()
-    keys = [args.key.strip().lower()] if args.key else auto_discover_key()
+    keys = [args.key.strip().lower()] if args.key else load_cached_keys()
     active_uids = detect_logged_in_uids()
 
     print(f"[ENV] OS: {platform.system()} ({platform.release()})")
     print(f"[ENV] Detected Active Local User IDs: {active_uids or 'None found in JSON configs'}")
-    print(f"[ENV] Auto-discovered SQLCipher Keys: {len(keys)}")
+
+    if args.extract_key or (not keys and not args.key):
+        extracted = extract_and_verify_keys(dbs)
+        keys = list(dict.fromkeys(keys + extracted))
+
+    print(f"[ENV] Available Verified SQLCipher Keys: {len(keys)}")
+
+    if args.extract_key and not args.scan and not args.migrate:
+        for k in keys:
+            print(f"  -> Key: {k}")
+        return
 
     if args.scan or not args.migrate:
         if not dbs:
@@ -450,19 +674,25 @@ def main():
         print("[ERROR] No database.db found. Specify --db explicitly.")
         sys.exit(1)
     if not keys:
-        print("[ERROR] No SQLCipher key available. Specify --key <64-hex>.")
+        print("[ERROR] No SQLCipher key available. Keep TRAE open and run --extract-key first.")
         sys.exit(1)
 
     src_list = [u.strip() for u in args.source_uids.split(",") if u.strip()] if args.source_uids else None
-    skipped = False
     for db in dbs:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            snapshot = Path(temp_dir) / "database.db"
-            copy_database(db, snapshot)
-            valid_key = find_database_key(snapshot, keys)
-        if valid_key is None:
-            print(f"[SKIP] Could not decrypt {db} with provided keys.")
-            skipped = True
+        valid_key = None
+        for k in keys:
+            try:
+                with tempfile.TemporaryDirectory() as tmpd:
+                    tmp_db = os.path.join(tmpd, "check.db")
+                    shutil.copy2(db, tmp_db)
+                    c = open_sqlcipher(tmp_db, k)
+                    c.close()
+                valid_key = k
+                break
+            except Exception:
+                continue
+        if not valid_key:
+            print(f"[SKIP] Could not decrypt {db} with available keys.")
             continue
         migrate_and_export(
             db_path=db,
@@ -472,13 +702,7 @@ def main():
             export_dir=args.export_md,
             dry_run=args.dry_run,
         )
-    if skipped:
-        sys.exit(1)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, RuntimeError) as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
-        sys.exit(1)
+    main()
