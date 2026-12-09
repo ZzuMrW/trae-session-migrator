@@ -13,7 +13,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 
@@ -135,11 +137,53 @@ def open_sqlcipher(db_path, key_hex):
         print("        Please run: pip install sqlcipher3-wheels")
         sys.exit(1)
 
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", key_hex):
+        raise ValueError("The SQLCipher key must contain 64 hexadecimal characters.")
+
     conn = sqlcipher3.connect(db_path)
-    cur = conn.cursor()
-    cur.execute(f"PRAGMA key = \"x'{key_hex}'\";")
-    cur.execute("SELECT COUNT(*) FROM sqlite_master;").fetchone()
+    try:
+        conn.execute(f"""PRAGMA key = "x'{key_hex}'";""")
+        conn.execute("SELECT COUNT(*) FROM sqlite_master;").fetchone()
+    except Exception:
+        conn.close()
+        raise
     return conn
+
+
+def database_state(db_path):
+    """Detect changes to the main file or WAL during a snapshot."""
+    main = Path(db_path).stat()
+    try:
+        wal = Path(f"{db_path}-wal").stat()
+    except FileNotFoundError:
+        wal = None
+    return tuple(
+        (entry.st_ino, entry.st_size, entry.st_mtime_ns) if entry is not None else None
+        for entry in (main, wal)
+    )
+
+
+def copy_database(db_path, destination, *, include_shm=False):
+    before = database_state(db_path)
+    shutil.copy2(db_path, destination)
+    for extension in ("-wal", "-shm") if include_shm else ("-wal",):
+        sidecar = Path(f"{db_path}{extension}")
+        if sidecar.exists():
+            shutil.copy2(sidecar, f"{destination}{extension}")
+    if database_state(db_path) != before:
+        raise RuntimeError(f"Database changed while copying {db_path}. Close TRAE and retry.")
+    return before
+
+
+def find_database_key(snapshot, keys):
+    for key in keys:
+        try:
+            conn = open_sqlcipher(str(snapshot), key)
+        except Exception:
+            continue
+        conn.close()
+        return key
+    return None
 
 
 def clean_user_text(raw_txt):
@@ -172,23 +216,20 @@ def clean_title(t):
 def scan_db(db_path, keys):
     print("\n==========================================")
     print(f"[DB] {db_path} ({os.path.getsize(db_path):,} B)")
-    conn = None
-    matched_key = None
-    for k in keys:
-        try:
-            conn = open_sqlcipher(db_path, k)
-            matched_key = k
-            break
-        except Exception:
-            conn = None
+    with tempfile.TemporaryDirectory() as temp_dir:
+        snapshot = Path(temp_dir) / "database.db"
+        copy_database(db_path, snapshot)
+        key = find_database_key(snapshot, keys)
+        if key is None:
+            print("  [STATUS] Encrypted. No matching key found. Supply a matching SQLCipher key.")
+            return
+        with closing(open_sqlcipher(str(snapshot), key)) as conn:
+            print("  [STATUS] Decrypted OK")
+            print_database_summary(conn)
 
-    if not conn:
-        print("  [STATUS] Encrypted. No matching key found automatically. Pass --key <64-hex>.")
-        return
 
-    print(f"  [STATUS] Decrypted OK (Key: {matched_key[:8]}...{matched_key[-8:]})")
+def print_database_summary(conn):
     cur = conn.cursor()
-
     print("  [PROJECTS & ACCOUNTS]")
     for pid, uid, name, path in cur.execute("SELECT project_id, user_id, name, absolute_path FROM project ORDER BY user_id"):
         print(f"    uid={uid} | pid={pid} | name={name} | path={path}")
@@ -208,25 +249,18 @@ def scan_db(db_path, keys):
         print(f"  [FALLBACK CACHE] server_history_info distinct sessions: {srv_cnt}")
     except Exception:
         pass
-    conn.close()
+    cur.close()
 
 
 def migrate_and_export(db_path, key_hex, target_uid, source_uids=None, export_dir=None, dry_run=False):
     ts = time.strftime("%Y%m%d_%H%M%S")
-    backup_dir = Path(db_path).parent / f"backup_before_migrate_{ts}"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-
-    for ext in ("", "-wal", "-shm"):
-        src = Path(db_path + ext)
-        if src.exists():
-            shutil.copy2(src, backup_dir / src.name)
+    backup_dir = Path(tempfile.mkdtemp(prefix=f"backup_before_migrate_{ts}_", dir=Path(db_path).parent))
+    backup_db = backup_dir / "database.db"
+    original_state = copy_database(db_path, backup_db, include_shm=True)
     print(f"[BACKUP] Saved full database snapshot to: {backup_dir}")
 
     work_db = backup_dir / "working_migrated.db"
-    shutil.copy2(backup_dir / "database.db", work_db)
-    for ext in ("-wal", "-shm"):
-        if (backup_dir / f"database.db{ext}").exists():
-            shutil.copy2(backup_dir / f"database.db{ext}", backup_dir / f"working_migrated.db{ext}")
+    copy_database(backup_db, work_db)
 
     conn = open_sqlcipher(str(work_db), key_hex)
     cur = conn.cursor()
@@ -352,12 +386,12 @@ def migrate_and_export(db_path, key_hex, target_uid, source_uids=None, export_di
     conn.close()
 
     if not dry_run:
-        for ext in ("", "-wal", "-shm"):
-            p = Path(db_path + ext)
-            if p.exists():
-                p.unlink()
-        shutil.copy2(work_db, db_path)
-        print(f"[SUCCESS] Replaced target database: {db_path}")
+        if database_state(db_path) != original_state:
+            raise RuntimeError(f"Database changed after backup: {db_path}. Close TRAE and retry.")
+        with closing(open_sqlcipher(str(work_db), key_hex)) as source:
+            with closing(open_sqlcipher(db_path, key_hex)) as destination:
+                source.backup(destination, pages=-1, progress=check_write_lock)
+        print(f"[SUCCESS] Updated target database: {db_path}")
     else:
         print(f"[DRY-RUN] Skipped overwriting target DB. Migrated copy kept at: {work_db}")
 
@@ -365,6 +399,12 @@ def migrate_and_export(db_path, key_hex, target_uid, source_uids=None, export_di
     print(f"[SUMMARY] Total active sessions now bound to uid={target_uid}: {total_target_sessions}")
     if out_root:
         print(f"[SUMMARY] Exported {exported_cnt} Markdown files to: {out_root.resolve()}")
+
+
+def check_write_lock(status, remaining, total):
+    # The backup API normally retries SQLITE_BUSY and SQLITE_LOCKED indefinitely.
+    if status in (5, 6):
+        raise RuntimeError("Database is locked. Close TRAE and retry.")
 
 
 def main():
@@ -378,6 +418,8 @@ def main():
     parser.add_argument("--export-md", type=str, help="Directory path to export all sessions as Markdown")
     parser.add_argument("--dry-run", action="store_true", help="Run migration on backup copy without replacing live DB")
     args = parser.parse_args()
+    if args.key is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", args.key.strip()):
+        parser.error("--key must contain 64 hexadecimal characters")
 
     dbs = [args.db] if args.db else detect_platform_dbs()
     keys = [args.key.strip().lower()] if args.key else auto_discover_key()
@@ -412,18 +454,15 @@ def main():
         sys.exit(1)
 
     src_list = [u.strip() for u in args.source_uids.split(",") if u.strip()] if args.source_uids else None
+    skipped = False
     for db in dbs:
-        valid_key = None
-        for k in keys:
-            try:
-                c = open_sqlcipher(db, k)
-                c.close()
-                valid_key = k
-                break
-            except Exception:
-                continue
-        if not valid_key:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            snapshot = Path(temp_dir) / "database.db"
+            copy_database(db, snapshot)
+            valid_key = find_database_key(snapshot, keys)
+        if valid_key is None:
             print(f"[SKIP] Could not decrypt {db} with provided keys.")
+            skipped = True
             continue
         migrate_and_export(
             db_path=db,
@@ -433,7 +472,13 @@ def main():
             export_dir=args.export_md,
             dry_run=args.dry_run,
         )
+    if skipped:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, RuntimeError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        sys.exit(1)
